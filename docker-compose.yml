@@ -1,0 +1,15 @@
+services:
+  rain-backfill:
+    build: .
+    image: rain-backfill:1.0.0
+    container_name: rain-backfill
+    ports:
+      - "8000:8000"
+    environment:
+      RAIN_DB_PATH: /data/rain.db
+    volumes:
+      - rain-data:/data
+    restart: unless-stopped
+
+volumes:
+  rain-data:

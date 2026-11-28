@@ -1,0 +1,3 @@
+# 依赖仅用于本地自测；运行时依赖见 requirements.txt
+pytest==9.2.0
+httpx==0.29.0
