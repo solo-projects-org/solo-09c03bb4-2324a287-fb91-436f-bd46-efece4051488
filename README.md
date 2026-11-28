@@ -28,6 +28,31 @@
 - **原子性**：单据写入与结果重算在同一个 SQLite 事务（`BEGIN IMMEDIATE`）内提交，
   任何一步失败整体回滚，库内状态不变。
 
+### 连续补单的求解状态复用（同进程）
+
+同一服务进程内连续给同一组补单时，若同时满足：
+
+1. 上一张已成功入账（事务已 `COMMIT`）；
+2. 上次该组回算有解（无解或失败不缓存状态）；
+3. 组内有效单据此后未被更正、撤销（用逐单“单号 + 区间 + 雨量”签名与当前已提交
+   数据比对）；
+4. 新单完全落在组原有范围内（组内小时连续，端点已存在于上次求解状态）；
+
+则不再做全量 Floyd–Warshall，而是把新单拆成的两条差分约束依次插入上次的闭包矩阵：
+
+```
+d'[i][j] = min(d[i][j], d[i][u] + w + d[v][j])
+```
+
+两次插入各 O(n²)（n = 组内边界点数 = 组内小时数 + 1），即新增约束的求解开销
+**至多随组内小时数的平方增长**。逐小时 `unique/non_unique/infeasible` 与无解组单号
+清单由更新后的闭包重新判定，结果与全量求解一致（随机对照用例覆盖）。
+
+回退全量求解的情形：合组、单据超出组原有范围、进程重启（进程内状态为空）、
+状态缺失/损坏/版本不符、组内单据签名与已提交数据不符。缓存只在事务提交成功后
+替换；写入失败回滚时旧缓存与回滚后的库内单据仍然一致。因此任何时刻被复用的状态
+都与当前已提交单据相符。
+
 ### 求解器原理（差分约束，无外部求解器依赖）
 
 对一组单据，取所有区间端点与被覆盖小时为边界点 b₀<…<bₘ，定义前缀累计量
@@ -88,7 +113,13 @@ docker compose up --build -d
 docker compose logs -f          # 观察启动
 curl http://localhost:8000/health
 bash scripts/api_examples.sh    # 跑一遍完整接口示例
+bash scripts/backfill_demo.sh   # 连续补单（增量求解）示例
 ```
+
+`scripts/backfill_demo.sh` 用同一站点连续补交：先补一张覆盖整段断档的组底单
+（首次全量求解），再逐张补完全落在组范围内的单据（每张只做增量求解），随后
+补一张越出组范围的新单、更正组内一张单据，最后再连续补两张，逐步打印逐小时
+结果与分组。服务端状态失效时会自动回退全量求解，接口响应不变。
 
 SQLite 数据文件位于命名卷 `rain-data` 的 `/data/rain.db`（WAL 模式）。
 停止与清理：
@@ -104,7 +135,7 @@ docker compose down -v         # 连数据卷一起删除
 python3 -m venv .venv          # 若无 pip，先 python get-pip.py --user --break-system-packages
 .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 RAIN_DB_PATH=/tmp/rain.db .venv/bin/uvicorn app.main:app --reload
-.venv/bin/python -m pytest -q  # 18 个用例：求解器 7 + 端到端 11
+.venv/bin/python -m pytest -q  # 29 个用例：求解器/增量 18 + 端到端 11
 ```
 
 ## 目录结构
@@ -117,7 +148,8 @@ app/
   db.py         SQLite 连接、建表、写锁
   schemas.py    Pydantic 模型
   timeutil.py   UTC 整点解析/格式化
-tests/          pytest（求解器单测 + API 端到端，含原子性回滚用例）
-scripts/api_examples.sh   curl 全流程示例
+tests/          pytest（求解器/增量状态复用 + API 端到端，含原子性回滚用例）
+scripts/api_examples.sh    curl 全流程示例
+scripts/backfill_demo.sh   curl 连续补单（增量）示例
 Dockerfile / docker-compose.yml
 ```

@@ -1,4 +1,4 @@
-"""小时雨量分配求解器。
+"""小时雨量分配求解器（差分约束 + Floyd-Warshall，无外部求解器依赖）。
 
 模型（一组共用小时的单据）
 --------------------------
@@ -21,11 +21,37 @@
         下界 = -d[j][i]，上界 = d[i][j]   （i=idx(h), j=idx(h+1)）
     下界==上界：所有可行分配在该小时取值相同 -> unique
     下界 < 上界：存在多种可行分配 -> non_unique
+
+增量扩展
+--------
+组内补一张完全落在组范围内的新单时，边界点集合不变，只需在已有闭包矩阵
+上插入一条新约束边。把“插入边 (u,v,w)”后的新闭包写成
+
+    d'[i][j] = min(d[i][j], d[i][u] + w + d[v][j])
+
+即可在 O(n²) 时间内精确更新全源最短路（n 为组内边界点数）。一条单据拆成
+两条有向边，顺序插入两次，整体仍是 O(n²)。随后由 d' 重新判定每小时上下界，
+与对该组全部单据做一次全量 Floyd-Warshall 的结果一致。
 """
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 NEG_INF = None  # 用 None 表示 -∞（无边可达）
+
+STATE_VERSION = 1
+
+
+class SolveResult(tuple):
+    """三元组 (feasible, covered_hours, hour_result)，附带可复用的求解状态。
+
+    仍可按 `feasible, covered, hour_result = solve_group(...)` 解包，兼容原有调用；
+    `.state` 为可行组的可选 JSON 化状态（边界点 + 闭包矩阵），不可行组为 None。
+    """
+
+    def __new__(cls, feasible, covered_hours, hour_result, state=None):
+        obj = super().__new__(cls, (feasible, covered_hours, hour_result))
+        obj.state = state
+        return obj
 
 
 def _floyd_warshall(matrix: List[List]) -> List[List]:
@@ -48,19 +74,45 @@ def _floyd_warshall(matrix: List[List]) -> List[List]:
     return d
 
 
-def solve_group(
-    tickets: Sequence[dict],
-) -> Tuple[bool, List[int], Dict[int, Tuple[str, int]]]:
-    """对一组单据求解。
+def _add_edge_closure(matrix: List[List], u: int, v: int, w: int) -> List[List]:
+    """在闭包矩阵上插入边 P_v - P_u <= w，O(n²) 精确更新闭包。
 
-    tickets: [{"ticket_no", "start_hour", "end_hour", "amount_tenth_mm"}, ...]
-    返回 (feasible, covered_hours, hour_result)
-      hour_result: {hour: (status, amount_tenth_mm)}
-        status 为 "unique" 时 amount 为确定值；"non_unique" 时 amount 为 None
-      不可行时 covered_hours 仍返回（供上层整组留空并列单号）。
+    前提：matrix 已是某张约束图的全源最短路闭包。
     """
+    n = len(matrix)
+    # 必须引用旧矩阵：新闭包由旧闭包与这条边唯一组成
+    col_u = [matrix[i][u] for i in range(n)]
+    row_v = matrix[v]
+    new = [row[:] for row in matrix]
+    for i in range(n):
+        a = col_u[i]
+        if a is None:
+            continue
+        base = a + w
+        new_row = new[i]
+        for j in range(n):
+            b = row_v[j]
+            if b is None:
+                continue
+            cand = base + b
+            cur = new_row[j]
+            if cur is None or cand < cur:
+                new_row[j] = cand
+    return new
+
+
+def _has_negative_diagonal(matrix: List[List]) -> bool:
+    for i, row in enumerate(matrix):
+        value = row[i]
+        if value is not None and value < 0:
+            return True
+    return False
+
+
+def _build_model(tickets: Sequence[dict]):
+    """由一组单据构造边界点、被覆盖小时与初始约束矩阵（未做闭包）。"""
     boundaries = set()
-    covered: set[int] = set()
+    covered: set = set()
     for t in tickets:
         s, e = t["start_hour"], t["end_hour"]
         boundaries.add(s)
@@ -97,20 +149,101 @@ def solve_group(
         add_constraint(s, e, a)      # P_e - P_s <= a
         add_constraint(e, s, -a)     # P_s - P_e <= -a
 
-    d = _floyd_warshall(d)
+    return b, sorted(covered), idx, d
 
-    # 正环判定
-    for i in range(n):
-        if d[i][i] is not None and d[i][i] < 0:
-            return False, sorted(covered), {}
 
-    hour_result: Dict[int, Tuple[str, int]] = {}
+def _hour_results(matrix: List[List], idx: Dict[int, int], covered: Iterable[int]) -> Dict[int, Tuple[str, Optional[int]]]:
+    result: Dict[int, Tuple[str, Optional[int]]] = {}
     for h in sorted(covered):
         i, j = idx[h], idx[h + 1]
-        upper = d[i][j]          # x_h <= 上界
-        lower = -d[j][i]         # x_h >= 下界
+        upper = matrix[i][j]        # x_h <= 上界
+        lower = -matrix[j][i]       # x_h >= 下界（单调边保证有限）
         if lower == upper:
-            hour_result[h] = ("unique", int(lower))
+            result[h] = ("unique", int(lower))
         else:
-            hour_result[h] = ("non_unique", None)
-    return True, sorted(covered), hour_result
+            result[h] = ("non_unique", None)
+    return result
+
+
+def solve_group(
+    tickets: Sequence[dict],
+) -> SolveResult:
+    """对一组单据做全量求解。
+
+    tickets: [{"ticket_no", "start_hour", "end_hour", "amount_tenth_mm"}, ...]
+    返回 (feasible, covered_hours, hour_result)，并带 `.state`：
+      hour_result: {hour: (status, amount_tenth_mm)}
+        status 为 "unique" 时 amount 为确定值；"non_unique" 时 amount 为 None
+      不可行时 covered_hours 仍返回（供上层整组留空并列单号），state 为 None。
+    """
+    b, covered, idx, d = _build_model(tickets)
+    d = _floyd_warshall(d)
+
+    if _has_negative_diagonal(d):
+        return SolveResult(False, covered, {}, None)
+
+    hour_result = _hour_results(d, idx, covered)
+    state = {
+        "v": STATE_VERSION,
+        "boundaries": b,
+        "covered": covered,
+        "dist": d,
+    }
+    return SolveResult(True, covered, hour_result, state)
+
+
+def _validate_state(state: dict) -> Tuple[List[int], List[List], List[int]]:
+    """校验并取出可复用状态；损坏/版本不符时抛 ValueError，由上层回退全量求解。"""
+    if not isinstance(state, dict) or state.get("v") != STATE_VERSION:
+        raise ValueError("unsupported solve state")
+    boundaries = state.get("boundaries")
+    dist = state.get("dist")
+    covered = state.get("covered")
+    if not isinstance(boundaries, list) or not isinstance(dist, list) or not isinstance(covered, list):
+        raise ValueError("malformed solve state")
+    n = len(boundaries)
+    if n == 0 or len(dist) != n or any(not isinstance(row, list) or len(row) != n for row in dist):
+        raise ValueError("malformed solve state matrix")
+    if any(boundaries[k] >= boundaries[k + 1] for k in range(n - 1)):
+        raise ValueError("boundaries are not strictly increasing")
+    if _has_negative_diagonal(dist):
+        raise ValueError("infeasible solve state")
+    return boundaries, dist, covered
+
+
+def extend_state(state: dict, ticket: dict) -> SolveResult:
+    """把一张完全落在已有组范围内的新单增量并入上次求解状态。
+
+    状态须来自可行组（solve_group(...).state 或本函数返回值）。新单的所有
+    端点必须已存在于状态边界点中（组覆盖连续，组内区间天然满足）。
+    开销 O(n²)；返回与对该组全部单据全量求解一致的判定结果。
+
+    状态缺失/损坏/端点不在范围内时抛 ValueError，调用方应改走全量求解。
+    """
+    boundaries, dist, covered = _validate_state(state)
+    idx = {v: i for i, v in enumerate(boundaries)}
+
+    s = ticket.get("start_hour")
+    e = ticket.get("end_hour")
+    a = ticket.get("amount_tenth_mm")
+    if s not in idx or e not in idx or not isinstance(a, int) or a < 0:
+        raise ValueError("ticket is outside the solve state or malformed")
+    if e <= s:
+        raise ValueError("empty ticket interval")
+
+    # 单据等式拆成两条有向边；每条插入后都检查正环，若已不可行立即返回。
+    d = _add_edge_closure(dist, idx[s], idx[e], a)
+    if _has_negative_diagonal(d):
+        return SolveResult(False, sorted(covered), {}, None)
+    d = _add_edge_closure(d, idx[e], idx[s], -a)
+    if _has_negative_diagonal(d):
+        return SolveResult(False, sorted(covered), {}, None)
+
+    hour_result = _hour_results(d, idx, covered)
+    new_state = {
+        "v": STATE_VERSION,
+        "boundaries": boundaries,
+        "covered": covered,
+        "dist": d,
+    }
+    return SolveResult(True, sorted(covered), hour_result, new_state)
